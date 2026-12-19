@@ -40,10 +40,16 @@ class ValidatePromptUseCaseTest {
             rawModelOverride = "gpt-4; cat /etc/passwd"
         )
         assertTrue(result is ValidatePromptUseCase.ValidationResult.Invalid)
+
+        val flagAttempt = useCase(
+            rawPrompt = "Bonjour agy",
+            rawModelOverride = "--exec=sh"
+        )
+        assertTrue(flagAttempt is ValidatePromptUseCase.ValidationResult.Invalid)
     }
 
     @Test
-    fun `accepts standard agy execution modes`() {
+    fun `accepts standard agy execution modes and real PC model names`() {
         for (mode in listOf("auto", "accept-edits", "plan")) {
             val result = useCase(
                 rawPrompt = "Analyse ce code",
@@ -51,6 +57,15 @@ class ValidatePromptUseCaseTest {
             )
             assertTrue("Mode $mode should be valid", result is ValidatePromptUseCase.ValidationResult.Valid)
             assertEquals(mode, (result as ValidatePromptUseCase.ValidationResult.Valid).prompt.modelOverride)
+        }
+
+        for (model in listOf("Gemini Hydrogen (Low)", "Gemini Neon (High)", "Claude Opus 5.5 (High)")) {
+            val result = useCase(
+                rawPrompt = "Analyse ce code",
+                rawModelOverride = model
+            )
+            assertTrue("Model $model should be valid", result is ValidatePromptUseCase.ValidationResult.Valid)
+            assertEquals(model, (result as ValidatePromptUseCase.ValidationResult.Valid).prompt.modelOverride)
         }
     }
 }

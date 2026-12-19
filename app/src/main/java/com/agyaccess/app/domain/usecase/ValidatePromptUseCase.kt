@@ -53,11 +53,12 @@ class ValidatePromptUseCase @Inject constructor() {
         val validatedModel = rawModelOverride?.trim()?.takeIf { it.isNotEmpty() }
         if (validatedModel != null && !isValidModeOrModel(validatedModel)) {
             return ValidationResult.Invalid(
-                "Mode ou modèle invalide (modes autorisés : auto, accept-edits, plan ; caractères autorisés : a-z, A-Z, 0-9, ., _, -, :, /)."
+                "Mode ou modèle invalide (caractères non autorisés détectés)."
             )
         }
 
-        val isSensitive = SENSITIVE_INTENT_PATTERNS.any { it.containsMatchIn(sanitized) }
+        val normalizedForSensitiveCheck = stripDiacritics(sanitized)
+        val isSensitive = SENSITIVE_INTENT_PATTERNS.any { it.containsMatchIn(normalizedForSensitiveCheck) }
 
         return ValidationResult.Valid(
             ValidatedPrompt(
@@ -66,6 +67,11 @@ class ValidatePromptUseCase @Inject constructor() {
                 requiresSensitiveConfirmation = isSensitive
             )
         )
+    }
+
+    private fun stripDiacritics(input: String): String {
+        val decomposed = java.text.Normalizer.normalize(input, java.text.Normalizer.Form.NFD)
+        return DIACRITICS_REGEX.replace(decomposed, "")
     }
 
     private fun isValidModeOrModel(value: String): Boolean {
@@ -95,14 +101,18 @@ class ValidatePromptUseCase @Inject constructor() {
         const val MAX_PROMPT_LENGTH = 100_000
 
         private val ALLOWED_MODES = setOf("auto", "accept-edits", "plan")
-        private val MODEL_NAME_REGEX = Regex("^[A-Za-z0-9._\\-:/]{1,64}$")
+        // Autorise les vrais noms de modèles agy ex. "Gemini Hydrogen (Low)", "Claude Opus 5.5 (High)"
+        // tout en interdisant strictement ; | & $ ` < > \ et les options commençant par '-'
+        private val MODEL_NAME_REGEX = Regex("^[A-Za-z0-9][A-Za-z0-9 ._\\-():/]{0,79}$")
+
+        private val DIACRITICS_REGEX = Regex("\\p{InCombiningDiacriticalMarks}+")
 
         private val SENSITIVE_INTENT_PATTERNS = listOf(
             Regex("\\b(rm\\s+-rf|dd\\s+if=|mkfs|format|drop\\s+database|truncate\\s+table)\\b", RegexOption.IGNORE_CASE),
             Regex("\\b(shutdown|reboot|poweroff|init\\s+0|halt)\\b", RegexOption.IGNORE_CASE),
             Regex("\\b(iptables\\s+-F|ufw\\s+disable|setenforce\\s+0)\\b", RegexOption.IGNORE_CASE),
             Regex("\\b(chmod\\s+-R\\s+777|chown\\s+-R)\\b", RegexOption.IGNORE_CASE),
-            Regex("\\b(supprime|efface|reinitialise|formate|arrete|eteins|redemarre)\\b", RegexOption.IGNORE_CASE)
+            Regex("\\b(supprim\\w*|effac\\w*|reinitialis\\w*|format\\w*|arret\\w*|etein\\w*|redemarr\\w*)\\b", RegexOption.IGNORE_CASE)
         )
     }
 }

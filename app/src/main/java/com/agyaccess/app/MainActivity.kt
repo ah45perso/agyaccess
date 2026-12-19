@@ -10,6 +10,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.agyaccess.app.data.security.BiometricAuthManager
 import com.agyaccess.app.presentation.chat.ChatEffect
@@ -22,8 +24,7 @@ import javax.inject.Inject
 
 /**
  * Activité principale héritant de [FragmentActivity] (requis par `BiometricPrompt`).
- * Active `FLAG_SECURE` afin d'empêcher les captures d'écran et l'exposition des
- * clés API / conversations dans l'aperçu des applications récentes Android.
+ * Active `FLAG_SECURE` et reconnecte automatiquement les flux SSE au retour au premier plan.
  */
 @AndroidEntryPoint
 class MainActivity : FragmentActivity() {
@@ -47,6 +48,11 @@ class MainActivity : FragmentActivity() {
                 val uiState by chatViewModel.uiState.collectAsStateWithLifecycle()
                 val snackbarHostState = remember { SnackbarHostState() }
 
+                // Reconnexion & resynchronisation automatique dès le retour au premier plan
+                LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+                    chatViewModel.onIntent(ChatIntent.OnAppForegrounded)
+                }
+
                 LaunchedEffect(Unit) {
                     chatViewModel.effects.collect { effect ->
                         when (effect) {
@@ -67,7 +73,6 @@ class MainActivity : FragmentActivity() {
                                     }
 
                                     is BiometricAuthManager.AuthResult.Unavailable -> {
-                                        // Si aucun matériel/code biométrique n'est enrôlé, évite le blocage permanent
                                         chatViewModel.onIntent(ChatIntent.OnAppUnlocked)
                                         snackbarHostState.showSnackbar(result.reason)
                                     }

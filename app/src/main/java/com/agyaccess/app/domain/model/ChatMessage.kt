@@ -8,6 +8,17 @@ enum class ToolCallStatus {
     FAILED
 }
 
+data class TokenUsage(
+    val inputTokens: Int = 0,
+    val outputTokens: Int = 0,
+    val thinkingTokens: Int = 0,
+    val cacheReadTokens: Int = 0,
+    val totalTokens: Int = 0
+) {
+    val hasAnyTokens: Boolean
+        get() = totalTokens > 0 || inputTokens > 0 || outputTokens > 0
+}
+
 /**
  * Modèle scellé représentant un élément de l'historique d'une session agy.
  */
@@ -19,6 +30,7 @@ sealed interface ChatMessage {
         override val id: String = UUID.randomUUID().toString(),
         override val timestampEpochMs: Long = System.currentTimeMillis(),
         val content: String,
+        val mode: String? = null,
         val modelOverride: String? = null
     ) : ChatMessage
 
@@ -27,7 +39,11 @@ sealed interface ChatMessage {
         override val timestampEpochMs: Long = System.currentTimeMillis(),
         val content: String,
         val isStreaming: Boolean = false,
-        val wasCancelled: Boolean = false
+        val wasCancelled: Boolean = false,
+        val modelName: String? = null,
+        val durationSeconds: Double? = null,
+        val usage: TokenUsage? = null,
+        val numTurns: Int? = null
     ) : ChatMessage
 
     data class ToolCall(
@@ -37,6 +53,7 @@ sealed interface ChatMessage {
         val summary: String,
         val argumentsPreview: String? = null,
         val outputPreview: String? = null,
+        val durationSeconds: Double? = null,
         val status: ToolCallStatus = ToolCallStatus.RUNNING
     ) : ChatMessage
 

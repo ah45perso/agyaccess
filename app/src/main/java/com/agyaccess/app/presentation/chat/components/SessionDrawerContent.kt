@@ -1,6 +1,7 @@
 package com.agyaccess.app.presentation.chat.components
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,6 +21,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.DeleteForever
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
@@ -33,19 +35,25 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.NavigationDrawerItem
 import androidx.compose.material3.NavigationDrawerItemDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.agyaccess.app.domain.model.ServerHealthState
+import com.agyaccess.app.domain.model.ServerStatus
+import com.agyaccess.app.domain.model.Session
 import com.agyaccess.app.domain.model.SessionRuntimeState
 import com.agyaccess.app.domain.model.SessionStatus
 import com.agyaccess.app.presentation.theme.StatusErrorColor
 import com.agyaccess.app.presentation.theme.StatusRunningColor
 import com.agyaccess.app.presentation.theme.StatusWaitingColor
+import java.util.Locale
 
 @Composable
 fun SessionDrawerContent(
@@ -53,27 +61,31 @@ fun SessionDrawerContent(
     archivedSessions: List<SessionRuntimeState>,
     selectedSessionId: String?,
     nasHostDisplay: String,
+    serverHealth: ServerHealthState,
+    serverStatus: ServerStatus?,
     isRefreshing: Boolean,
     isCreatingSession: Boolean,
     onCreateSession: () -> Unit,
     onSelectSession: (String) -> Unit,
+    onRenameSession: (Session) -> Unit,
     onToggleArchive: (String) -> Unit,
     onDeleteSession: (String) -> Unit,
     onRefresh: () -> Unit,
+    onOpenStatusSheet: () -> Unit,
     onOpenSettings: () -> Unit,
     onLockApp: () -> Unit
 ) {
     ModalDrawerSheet(
         modifier = Modifier
             .fillMaxHeight()
-            .width(310.dp)
+            .width(320.dp)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxHeight()
                 .padding(horizontal = 12.dp, vertical = 16.dp)
         ) {
-            // En-tête NAS + Actions rapides
+            // En-tête serveur + état temps réel
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -87,13 +99,34 @@ fun SessionDrawerContent(
                         style = MaterialTheme.typography.titleLarge,
                         color = MaterialTheme.colorScheme.onSurface
                     )
-                    Text(
-                        text = nasHostDisplay.ifBlank { "NAS non configuré" },
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        val dotColor = when (serverHealth) {
+                            is ServerHealthState.Online -> StatusRunningColor
+                            is ServerHealthState.Offline -> StatusErrorColor
+                            else -> StatusWaitingColor
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(dotColor)
+                        )
+                        Text(
+                            text = buildString {
+                                append(serverStatus?.hostname?.ifBlank { nasHostDisplay } ?: nasHostDisplay.ifBlank { "Non configuré" })
+                                if (serverHealth is ServerHealthState.Online) {
+                                    append(" · ${serverHealth.latencyMs}ms")
+                                }
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
 
                 IconButton(onClick = onRefresh, enabled = !isRefreshing) {
@@ -101,6 +134,51 @@ fun SessionDrawerContent(
                         CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
                     } else {
                         Icon(Icons.Rounded.Refresh, contentDescription = "Synchroniser")
+                    }
+                }
+            }
+
+            // Mini carte Quotas PC (cliquable pour ouvrir la fiche complète)
+            if (serverStatus != null) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(onClick = onOpenStatusSheet)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Text(
+                            text = formatShortModelName(serverStatus.defaultModel),
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        val quotaLine = buildList {
+                            serverStatus.quotas.gemini5h?.let {
+                                add("Gem 5h ${String.format(Locale.US, "%.0f%%", it.remainingPct)}")
+                            }
+                            serverStatus.quotas.geminiWeekly?.let {
+                                add("7j ${String.format(Locale.US, "%.0f%%", it.remainingPct)}")
+                            }
+                            serverStatus.quotas.claude5h?.let {
+                                add("Cl 5h ${String.format(Locale.US, "%.0f%%", it.remainingPct)}")
+                            }
+                        }.joinToString(" · ")
+                        if (quotaLine.isNotEmpty()) {
+                            Text(
+                                text = quotaLine,
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
             }
@@ -123,7 +201,7 @@ fun SessionDrawerContent(
                     Icon(Icons.Rounded.Add, contentDescription = null)
                 }
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("Nouvelle conversation")
+                Text("Nouveau chat")
             }
 
             Spacer(modifier = Modifier.height(14.dp))
@@ -136,14 +214,14 @@ fun SessionDrawerContent(
             ) {
                 item {
                     SectionHeader(
-                        title = "Conversations actives (${activeSessions.size})"
+                        title = "Conversations (${activeSessions.size})"
                     )
                 }
 
                 if (activeSessions.isEmpty()) {
                     item {
                         Text(
-                            text = "Aucune session active. Créez-en une pour discuter avec agy.",
+                            text = "Aucune conversation. Envoyez un message pour démarrer un chat direct avec Antigravity.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
@@ -158,6 +236,7 @@ fun SessionDrawerContent(
                             runtime = runtime,
                             selected = runtime.session.sessionId == selectedSessionId,
                             onClick = { onSelectSession(runtime.session.sessionId) },
+                            onRename = { onRenameSession(runtime.session) },
                             onToggleArchive = { onToggleArchive(runtime.session.sessionId) },
                             onDelete = { onDeleteSession(runtime.session.sessionId) }
                         )
@@ -177,6 +256,7 @@ fun SessionDrawerContent(
                             runtime = runtime,
                             selected = runtime.session.sessionId == selectedSessionId,
                             onClick = { onSelectSession(runtime.session.sessionId) },
+                            onRename = { onRenameSession(runtime.session) },
                             onToggleArchive = { onToggleArchive(runtime.session.sessionId) },
                             onDelete = { onDeleteSession(runtime.session.sessionId) }
                         )
@@ -223,6 +303,7 @@ private fun SessionDrawerRow(
     runtime: SessionRuntimeState,
     selected: Boolean,
     onClick: () -> Unit,
+    onRename: () -> Unit,
     onToggleArchive: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -262,8 +343,11 @@ private fun SessionDrawerRow(
                         )
                     }
                 }
+                val subtitle = runtime.liveStatusBanner
+                    ?: runtime.session.lastMessagePreview
+                    ?: runtime.session.status.displayLabel()
                 Text(
-                    text = runtime.liveStatusBanner ?: runtime.session.status.displayLabel(),
+                    text = subtitle,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.labelSmall,
@@ -274,8 +358,19 @@ private fun SessionDrawerRow(
         badge = {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(
+                    onClick = onRename,
+                    modifier = Modifier.size(26.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Edit,
+                        contentDescription = "Renommer",
+                        modifier = Modifier.size(15.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                IconButton(
                     onClick = onToggleArchive,
-                    modifier = Modifier.size(28.dp)
+                    modifier = Modifier.size(26.dp)
                 ) {
                     Icon(
                         imageVector = if (runtime.session.isArchived) {
@@ -284,18 +379,18 @@ private fun SessionDrawerRow(
                             Icons.Rounded.Archive
                         },
                         contentDescription = if (runtime.session.isArchived) "Désarchiver" else "Archiver",
-                        modifier = Modifier.size(16.dp),
+                        modifier = Modifier.size(15.dp),
                         tint = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
                 IconButton(
                     onClick = onDelete,
-                    modifier = Modifier.size(28.dp)
+                    modifier = Modifier.size(26.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.DeleteForever,
-                        contentDescription = "Supprimer la conversation",
-                        modifier = Modifier.size(16.dp),
+                        contentDescription = "Supprimer",
+                        modifier = Modifier.size(15.dp),
                         tint = MaterialTheme.colorScheme.error.copy(alpha = 0.85f)
                     )
                 }
@@ -337,6 +432,6 @@ fun SessionStatus.displayLabel(): String = when (this) {
     SessionStatus.IDLE -> "Prêt"
     SessionStatus.RUNNING -> "En cours"
     SessionStatus.WAITING -> "En attente"
-    SessionStatus.COMPLETED -> "Terminé"
+    SessionStatus.COMPLETED -> "Prêt"
     SessionStatus.ERROR -> "Erreur"
 }

@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -18,7 +17,7 @@ import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.DeleteForever
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.VpnKey
+import androidx.compose.material.icons.rounded.NetworkCheck
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
@@ -26,12 +25,14 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -52,6 +53,9 @@ import com.agyaccess.app.domain.model.NasConfig
 @Composable
 fun SettingsDialog(
     initialConfig: NasConfig,
+    isTestingConnection: Boolean,
+    connectionTestMessage: String?,
+    onTestConnection: () -> Unit,
     onDismiss: () -> Unit,
     onSave: (NasConfig) -> Unit,
     onClearSecrets: () -> Unit
@@ -93,7 +97,7 @@ fun SettingsDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Connexion au NAS agy") },
+        title = { Text("Connexion au serveur agy") },
         text = {
             Column(
                 modifier = Modifier
@@ -120,7 +124,7 @@ fun SettingsDialog(
                             imageVector = Icons.Rounded.Bolt,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(36.dp)
+                            modifier = Modifier.size(34.dp)
                         )
                         Text(
                             text = "Accès Tailscale 1-Click",
@@ -129,7 +133,7 @@ fun SettingsDialog(
                             color = MaterialTheme.colorScheme.onPrimaryContainer
                         )
                         Text(
-                            text = "Si Tailscale est actif sur votre téléphone, appuyez ci-dessous pour vous connecter instantanément sans rien saisir.",
+                            text = "Avec Tailscale actif sur votre téléphone, connectez-vous instantanément au serveur distant sans rien saisir.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
                             textAlign = TextAlign.Center
@@ -154,20 +158,67 @@ fun SettingsDialog(
                         ) {
                             Icon(Icons.Rounded.Bolt, contentDescription = null)
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Se connecter au NAS")
+                            Text("Se connecter au serveur")
                         }
+                    }
+                }
+
+                // 2. Diagnostic de connexion en direct
+                OutlinedButton(
+                    onClick = onTestConnection,
+                    enabled = !isTestingConnection,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    if (isTestingConnection) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.NetworkCheck,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(if (isTestingConnection) "Test en cours…" else "Tester la connexion")
+                }
+
+                if (!connectionTestMessage.isNullOrBlank()) {
+                    val isOk = connectionTestMessage.startsWith("Connecté")
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (isOk) {
+                            MaterialTheme.colorScheme.secondaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.errorContainer
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = connectionTestMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (isOk) {
+                                MaterialTheme.colorScheme.onSecondaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onErrorContainer
+                            },
+                            modifier = Modifier.padding(10.dp)
+                        )
                     }
                 }
 
                 HorizontalDivider()
 
-                // 2. Options avancées / Personnalisation
+                // 3. Options avancées / Personnalisation
                 OutlinedButton(
                     onClick = { showAdvanced = !showAdvanced },
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(10.dp)
                 ) {
-                    Text(if (showAdvanced) "Masquer les options manuelles" else "Options manuelles / personnalisées")
+                    Text(if (showAdvanced) "Masquer les options manuelles" else "Options manuelles / sécurité")
                     Spacer(modifier = Modifier.width(4.dp))
                     Icon(
                         imageVector = if (showAdvanced) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,

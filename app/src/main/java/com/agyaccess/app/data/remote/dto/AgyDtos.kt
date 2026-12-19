@@ -11,7 +11,49 @@ import kotlinx.serialization.Serializable
 @Serializable
 data class HealthResponseDto(
     @SerialName("status") val status: String = "ok",
-    @SerialName("host") val host: String = ""
+    @SerialName("host") val host: String = "",
+    @SerialName("version") val version: String = "",
+    @SerialName("uptime_seconds") val uptimeSeconds: Int = 0
+)
+
+@Serializable
+data class QuotaBucketDto(
+    @SerialName("remaining_pct") val remainingPct: Double = 100.0,
+    @SerialName("reset_in_seconds") val resetInSeconds: Int = 0,
+    @SerialName("reset_time") val resetTime: String? = null
+)
+
+@Serializable
+data class ServerQuotasDto(
+    @SerialName("gemini_5h") val gemini5h: QuotaBucketDto? = null,
+    @SerialName("gemini_weekly") val geminiWeekly: QuotaBucketDto? = null,
+    @SerialName("claude_5h") val claude5h: QuotaBucketDto? = null,
+    @SerialName("claude_weekly") val claudeWeekly: QuotaBucketDto? = null
+)
+
+@Serializable
+data class ServerStatusDto(
+    @SerialName("bridge_version") val bridgeVersion: String = "",
+    @SerialName("host") val host: String = "",
+    @SerialName("hostname") val hostname: String = "",
+    @SerialName("cwd") val cwd: String = "/home/ah",
+    @SerialName("uptime_seconds") val uptimeSeconds: Int = 0,
+    @SerialName("sessions_count") val sessionsCount: Int = 0,
+    @SerialName("running_sessions_count") val runningSessionsCount: Int = 0,
+    @SerialName("default_model") val defaultModel: String = "Gemini Hydrogen (Low)",
+    @SerialName("router_models") val routerModels: Map<String, String> = emptyMap(),
+    @SerialName("available_models") val availableModels: List<String> = emptyList(),
+    @SerialName("quotas") val quotas: ServerQuotasDto? = null,
+    @SerialName("today_tokens") val todayTokens: Long = 0L
+)
+
+@Serializable
+data class TokenUsageDto(
+    @SerialName("input_tokens") val inputTokens: Int = 0,
+    @SerialName("output_tokens") val outputTokens: Int = 0,
+    @SerialName("thinking_tokens") val thinkingTokens: Int = 0,
+    @SerialName("cache_read_tokens") val cacheReadTokens: Int = 0,
+    @SerialName("total_tokens") val totalTokens: Int = 0
 )
 
 @Serializable
@@ -34,9 +76,16 @@ data class SessionDto(
     @SerialName("created_at_epoch_ms") val createdAtEpochMs: Long? = null,
     @SerialName("updated_at_epoch_ms") val updatedAtEpochMs: Long? = null,
     @SerialName("active_model") val activeModel: String? = null,
+    @SerialName("cwd") val cwd: String? = null,
     @SerialName("last_prompt") val lastPrompt: String? = null,
+    @SerialName("last_message_preview") val lastMessagePreview: String? = null,
+    @SerialName("active_tool") val activeTool: String? = null,
+    @SerialName("error") val error: String? = null,
     @SerialName("events_count") val eventsCount: Int? = null,
-    @SerialName("messages") val messages: List<MessageDto> = emptyList()
+    @SerialName("last_event_id") val lastEventId: Int? = null,
+    @SerialName("messages_count") val messagesCount: Int? = null,
+    @SerialName("total_usage") val totalUsage: TokenUsageDto? = null,
+    @SerialName("messages") val messages: List<MessageDto>? = null
 ) {
     val sessionId: String
         get() = rawSessionId ?: rawId ?: ""
@@ -52,12 +101,22 @@ data class MessageDto(
     @SerialName("tool_status") val toolStatus: String? = null,
     @SerialName("arguments_preview") val argumentsPreview: String? = null,
     @SerialName("output_preview") val outputPreview: String? = null,
-    @SerialName("model_override") val modelOverride: String? = null
+    @SerialName("duration_seconds") val durationSeconds: Double? = null,
+    @SerialName("mode") val mode: String? = null,
+    @SerialName("model_override") val modelOverride: String? = null,
+    @SerialName("usage") val usage: TokenUsageDto? = null,
+    @SerialName("num_turns") val numTurns: Int? = null,
+    @SerialName("code") val code: String? = null
 )
 
 @Serializable
 data class CreateSessionRequestDto(
     @SerialName("title") val title: String? = null
+)
+
+@Serializable
+data class UpdateSessionRequestDto(
+    @SerialName("title") val title: String
 )
 
 @Serializable
@@ -68,6 +127,8 @@ data class CreateSessionResponseDto(
     @SerialName("title") val title: String? = null,
     @SerialName("status") val status: String = "idle",
     @SerialName("mode") val mode: String = "auto",
+    @SerialName("active_model") val activeModel: String? = null,
+    @SerialName("cwd") val cwd: String? = null,
     @SerialName("created_at") val createdAt: String? = null,
     @SerialName("updated_at") val updatedAt: String? = null,
     @SerialName("created_at_epoch_ms") val createdAtEpochMs: Long? = null
@@ -78,12 +139,13 @@ data class CreateSessionResponseDto(
 
 /**
  * Payload exact pour `POST /api/v1/sessions/{session_id}/prompt` :
- * `{"prompt": "texte utilisateur", "mode": "auto"|"accept-edits"|"plan"}`
+ * `{"prompt": "texte utilisateur", "mode": "auto"|"accept-edits"|"plan", "model": "..."}`
  */
 @Serializable
 data class PromptRequestDto(
     @SerialName("prompt") val prompt: String,
-    @SerialName("mode") val mode: String = "auto"
+    @SerialName("mode") val mode: String = "auto",
+    @SerialName("model") val model: String? = null
 )
 
 @Serializable
@@ -92,6 +154,8 @@ data class PromptAcceptedResponseDto(
     @SerialName("session_id") val sessionId: String? = null,
     @SerialName("status") val status: String = "running",
     @SerialName("mode") val mode: String? = null,
+    @SerialName("model") val model: String? = null,
+    @SerialName("turn_id") val turnId: Int? = null,
     @SerialName("prompt") val prompt: String? = null
 )
 
@@ -133,15 +197,8 @@ data class SseToolCallPayloadDto(
     @SerialName("summary") val summary: String = "",
     @SerialName("arguments_preview") val argumentsPreview: String? = null,
     @SerialName("output_preview") val outputPreview: String? = null,
+    @SerialName("duration_seconds") val durationSeconds: Double? = null,
     @SerialName("status") val status: String = "running"
-)
-
-@Serializable
-data class SseDonePayloadDto(
-    @SerialName("finish_reason") val finishReason: String? = null,
-    @SerialName("status") val status: String? = null,
-    @SerialName("session_id") val sessionId: String? = null,
-    @SerialName("returncode") val returncode: Int? = null
 )
 
 @Serializable

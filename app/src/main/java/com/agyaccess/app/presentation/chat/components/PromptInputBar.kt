@@ -1,28 +1,30 @@
 package com.agyaccess.app.presentation.chat.components
 
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Fingerprint
-import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
@@ -36,32 +38,45 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
 private val AVAILABLE_MODES = listOf(
-    "auto" to "Mode Auto (Exécution & Édition)",
-    "accept-edits" to "Mode Accept Edits (Revue manuelle)",
-    "plan" to "Mode Plan (Analyse sans modification)"
+    "auto" to "Auto (Exécution & Édition)",
+    "accept-edits" to "Accept Edits (Revue)",
+    "plan" to "Plan (Lecture seule)"
 )
 
 @Composable
 fun PromptInputBar(
     draft: String,
     isRunning: Boolean,
-    selectedModelOverride: String?,
+    selectedMode: String,
+    selectedModel: String?,
+    defaultServerModel: String?,
+    availableModels: List<String>,
     biometricSensitiveGuardEnabled: Boolean,
     onDraftChange: (String) -> Unit,
+    onModeSelect: (String) -> Unit,
     onModelSelect: (String?) -> Unit,
     onSend: () -> Unit,
     onCancel: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var modeMenuExpanded by remember { mutableStateOf(false) }
+    var modelMenuExpanded by remember { mutableStateOf(false) }
 
-    val displayLabel = when (selectedModelOverride?.trim()?.lowercase()) {
-        "accept-edits" -> "Mode Accept Edits"
-        "plan" -> "Mode Plan"
-        else -> "Mode Auto"
+    val modeLabel = when (selectedMode.trim().lowercase()) {
+        "accept-edits" -> "Accept Edits"
+        "plan" -> "Plan"
+        else -> "Auto"
+    }
+
+    val modelLabel = if (selectedModel.isNullOrBlank()) {
+        "Défaut (${formatShortModelName(defaultServerModel)})"
+    } else {
+        formatShortModelName(selectedModel)
     }
 
     Surface(
@@ -77,26 +92,29 @@ fun PromptInputBar(
                 .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            // Barre d'options : mode agy & indicateur biométrique
+            // Barre d'options PC : Sélecteur de Mode + Sélecteur de Modèle + Biométrie
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Box {
                     AssistChip(
                         onClick = { modeMenuExpanded = true },
                         label = {
                             Text(
-                                text = displayLabel,
-                                style = MaterialTheme.typography.labelSmall
+                                text = modeLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1
                             )
                         },
                         leadingIcon = {
                             Icon(
-                                imageVector = Icons.Rounded.Memory,
+                                imageVector = Icons.Rounded.Tune,
                                 contentDescription = null,
-                                modifier = Modifier.size(16.dp)
+                                modifier = Modifier.size(15.dp)
                             )
                         }
                     )
@@ -107,31 +125,84 @@ fun PromptInputBar(
                     ) {
                         AVAILABLE_MODES.forEach { (value, label) ->
                             DropdownMenuItem(
-                                text = { Text(label) },
+                                text = {
+                                    Text(
+                                        text = label,
+                                        fontWeight = if (value == selectedMode) FontWeight.Bold else FontWeight.Normal
+                                    )
+                                },
                                 onClick = {
                                     modeMenuExpanded = false
-                                    onModelSelect(value)
+                                    onModeSelect(value)
                                 }
                             )
                         }
                     }
                 }
 
-                if (biometricSensitiveGuardEnabled) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.Rounded.Fingerprint,
-                            contentDescription = "Protection biométrique active",
-                            tint = MaterialTheme.colorScheme.secondary,
-                            modifier = Modifier.size(16.dp)
+                Box {
+                    AssistChip(
+                        onClick = { modelMenuExpanded = true },
+                        label = {
+                            Text(
+                                text = modelLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.AutoAwesome,
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
+                    )
+
+                    DropdownMenu(
+                        expanded = modelMenuExpanded,
+                        onDismissRequest = { modelMenuExpanded = false }
+                    ) {
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = "Défaut serveur (${defaultServerModel ?: "Auto"})",
+                                    fontWeight = if (selectedModel == null) FontWeight.Bold else FontWeight.Normal
+                                )
+                            },
+                            onClick = {
+                                modelMenuExpanded = false
+                                onModelSelect(null)
+                            }
                         )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(
-                            text = "Actions sensibles protégées",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        if (availableModels.isNotEmpty()) {
+                            HorizontalDivider()
+                            availableModels.forEach { modelName ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = modelName,
+                                            fontWeight = if (modelName == selectedModel) FontWeight.Bold else FontWeight.Normal
+                                        )
+                                    },
+                                    onClick = {
+                                        modelMenuExpanded = false
+                                        onModelSelect(modelName)
+                                    }
+                                )
+                            }
+                        }
                     }
+                }
+
+                if (biometricSensitiveGuardEnabled) {
+                    Icon(
+                        imageVector = Icons.Rounded.Fingerprint,
+                        contentDescription = "Protection biométrique active",
+                        tint = MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.size(18.dp)
+                    )
                 }
             }
 
@@ -147,8 +218,8 @@ fun PromptInputBar(
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 48.dp, max = 148.dp),
-                    placeholder = { Text("Envoyer une instruction à agy…") },
-                    shape = RoundedCornerShape(20.dp),
+                    placeholder = { Text("Écrire à Antigravity…") },
+                    shape = RoundedCornerShape(22.dp),
                     maxLines = 5
                 )
 

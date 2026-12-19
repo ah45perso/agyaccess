@@ -7,6 +7,15 @@ package com.agyaccess.app.domain.model
 sealed interface StreamEvent {
     val eventId: String?
 
+    /** Initialisation d'un tour agy (modèle réel, répertoire de travail, conversation_id). */
+    data class Init(
+        override val eventId: String?,
+        val model: String? = null,
+        val cwd: String? = null,
+        val conversationId: String? = null,
+        val permissionMode: String? = null
+    ) : StreamEvent
+
     /** Fragment de texte (token) généré par l'agent. */
     data class Token(
         override val eventId: String?,
@@ -29,13 +38,28 @@ sealed interface StreamEvent {
         val summary: String,
         val argumentsPreview: String? = null,
         val outputPreview: String? = null,
+        val durationSeconds: Double? = null,
         val toolStatus: ToolCallStatus
     ) : StreamEvent
 
-    /** Fin propre de la réponse de l'agent. */
+    /** Résultat agrégé d'un tour agy (métriques PC : durée, tokens, réponse finale ou erreur). */
+    data class TurnResult(
+        override val eventId: String?,
+        val status: String,
+        val responseText: String? = null,
+        val error: String? = null,
+        val durationSeconds: Double? = null,
+        val usage: TokenUsage? = null,
+        val numTurns: Int? = null
+    ) : StreamEvent
+
+    /** Fin propre du tour côté bridge. */
     data class Done(
         override val eventId: String?,
-        val finishReason: String? = null
+        val finishReason: String? = null,
+        val status: String? = null,
+        val error: String? = null,
+        val activeModel: String? = null
     ) : StreamEvent
 
     /** Erreur renvoyée par le backend ou la couche transport. */

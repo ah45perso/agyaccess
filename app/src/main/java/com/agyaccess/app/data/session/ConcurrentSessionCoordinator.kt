@@ -8,6 +8,7 @@ import com.agyaccess.app.domain.model.Session
 import com.agyaccess.app.domain.model.SessionRuntimeState
 import com.agyaccess.app.domain.model.SessionStatus
 import com.agyaccess.app.domain.model.StreamEvent
+import com.agyaccess.app.domain.model.TokenUsage
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -27,9 +28,10 @@ import javax.inject.Singleton
  *
  * Chaque session dispose de son propre [Job] SSE indépendant exécuté dans un
  * [CoroutineScope] muni d'un `SupervisorJob` (une erreur sur la session A n'affecte
- * jamais la session B). L'utilisateur peut lancer un prompt sur A, basculer sur B et
- * lancer un second prompt simultanément : les deux flux continuent d'accumuler leurs
- * tokens et statuts d'outils dans [_sessionsRuntime] sans jamais bloquer l'UI.
+ * jamais la session B). Gère de façon fiable :
+ * - le multi-turn persistant (`CONNECTED_IDLE` entre deux tours) ;
+ * - l'hydratation complète de l'historique serveur sans écraser un streaming local ;
+ * - la reprise sans perte de tokens via `Last-Event-ID` monotone.
  */
 @Singleton
 class ConcurrentSessionCoordinator @Inject constructor(
@@ -40,6 +42,7 @@ class ConcurrentSessionCoordinator @Inject constructor(
     val sessionsRuntime: StateFlow<Map<String, SessionRuntimeState>> = _sessionsRuntime.asStateFlow()
 
     private val activeStreamJobs = ConcurrentHashMap<String, Job>()
+    private val lastKnownEventIds = ConcurrentHashMap<String, String>()
 
     @Volatile
     private var currentlyViewedSessionId: String? = null
@@ -58,30 +61,43 @@ class ConcurrentSessionCoordinator @Inject constructor(
     }
 
     /**
-     * Fusionne les sessions synchronisées depuis le NAS tout en préservant les buffers
-     * de streaming locaux pour les sessions déjà actives en arrière-plan.
+     * Fusionne la liste légère des sessions synchronisées depuis le serveur tout en préservant
+     * l'historique hydraté et les buffers de streaming locaux.
      */
     fun mergeRemoteSessions(remoteStates: List<SessionRuntimeState>) {
+        val remoteIds = remoteStates.mapTo(mutableSetOf()) { it.session.sessionId }
         _sessionsRuntime.update { current ->
             val merged = current.toMutableMap()
+            // Retire uniquement les sessions absentes côté serveur qui ne sont pas en cours de streaming local
+            val toRemove = merged.keys.filter { id ->
+                id !in remoteIds && activeStreamJobs[id]?.isActive != true
+            }
+            toRemove.forEach { merged.remove(it) }
+
             for (remote in remoteStates) {
                 val id = remote.session.sessionId
+                if (remote.session.lastEventId >= 0 && !lastKnownEventIds.containsKey(id)) {
+                    lastKnownEventIds[id] = remote.session.lastEventId.toString()
+                }
                 val existing = merged[id]
                 if (existing == null) {
                     merged[id] = remote
                 } else {
-                    val isStreamingLocally = activeStreamJobs[id]?.isActive == true
+                    val isStreamingLocally = existing.isRunning && activeStreamJobs[id]?.isActive == true
+                    val mergedSession = remote.session.copy(
+                        isArchived = existing.session.isArchived || remote.session.isArchived,
+                        status = if (isStreamingLocally) existing.session.status else remote.session.status,
+                        activeModel = remote.session.activeModel ?: existing.session.activeModel,
+                        cwd = remote.session.cwd ?: existing.session.cwd
+                    )
+                    val remoteHasMoreMessages = remote.isHydrated &&
+                        remote.messages.size > existing.messages.size &&
+                        !isStreamingLocally
                     merged[id] = existing.copy(
-                        session = if (isStreamingLocally) {
-                            remote.session.copy(status = existing.session.status)
-                        } else {
-                            remote.session
-                        },
-                        messages = if (isStreamingLocally || existing.messages.size >= remote.messages.size) {
-                            existing.messages
-                        } else {
-                            remote.messages
-                        }
+                        session = mergedSession,
+                        messages = if (remoteHasMoreMessages) remote.messages else existing.messages,
+                        isHydrated = existing.isHydrated || remoteHasMoreMessages,
+                        lastError = if (isStreamingLocally) existing.lastError else remote.lastError
                     )
                 }
             }
@@ -89,9 +105,69 @@ class ConcurrentSessionCoordinator @Inject constructor(
         }
     }
 
+    /**
+     * Applique le détail complet retourné par `GET /api/v1/sessions/{id}` (messages, outils, usage).
+     * Préserve la bulle de streaming en cours si la session streame activement localement.
+     */
+    fun hydrateSessionDetail(remote: SessionRuntimeState) {
+        val id = remote.session.sessionId
+        if (remote.session.lastEventId >= 0) {
+            val currentSeq = lastKnownEventIds[id]?.toIntOrNull() ?: -1
+            if (remote.session.lastEventId > currentSeq) {
+                lastKnownEventIds[id] = remote.session.lastEventId.toString()
+            }
+        }
+        _sessionsRuntime.update { current ->
+            val existing = current[id]
+            val isActivelyStreamingLocally = existing != null &&
+                existing.isRunning &&
+                activeStreamJobs[id]?.isActive == true &&
+                existing.messages.lastOrNull().let { it is ChatMessage.Assistant && it.isStreaming }
+
+            val merged = if (existing == null) {
+                remote.copy(isHydrated = true, isLoadingHistory = false)
+            } else {
+                existing.copy(
+                    session = remote.session.copy(
+                        isArchived = existing.session.isArchived || remote.session.isArchived,
+                        status = if (isActivelyStreamingLocally) existing.session.status else remote.session.status,
+                        activeModel = remote.session.activeModel ?: existing.session.activeModel,
+                        cwd = remote.session.cwd ?: existing.session.cwd
+                    ),
+                    messages = if (isActivelyStreamingLocally && existing.messages.size >= remote.messages.size) {
+                        existing.messages
+                    } else {
+                        remote.messages
+                    },
+                    isHydrated = true,
+                    isLoadingHistory = false,
+                    lastError = if (isActivelyStreamingLocally) existing.lastError else remote.lastError
+                )
+            }
+            current + (id to merged)
+        }
+    }
+
+    fun markLoadingHistory(sessionId: String, loading: Boolean) {
+        updateSession(sessionId) { state ->
+            state.copy(isLoadingHistory = loading)
+        }
+    }
+
     fun registerNewSession(session: Session) {
         _sessionsRuntime.update { current ->
-            current + (session.sessionId to SessionRuntimeState(session = session))
+            current + (session.sessionId to SessionRuntimeState(session = session, isHydrated = true))
+        }
+    }
+
+    fun updateSessionMetadata(updatedSession: Session) {
+        updateSession(updatedSession.sessionId) { state ->
+            state.copy(
+                session = state.session.copy(
+                    title = updatedSession.title,
+                    updatedAtEpochMs = updatedSession.updatedAtEpochMs
+                )
+            )
         }
     }
 
@@ -103,6 +179,7 @@ class ConcurrentSessionCoordinator @Inject constructor(
 
     fun removeSession(sessionId: String) {
         stopLocalStream(sessionId, markCancelled = true)
+        lastKnownEventIds.remove(sessionId)
         _sessionsRuntime.update { current ->
             current - sessionId
         }
@@ -115,12 +192,13 @@ class ConcurrentSessionCoordinator @Inject constructor(
     fun appendOptimisticPrompt(
         sessionId: String,
         prompt: String,
+        mode: String,
         modelOverride: String?
     ) {
         val now = System.currentTimeMillis()
         updateSession(sessionId) { state ->
             val updatedTitle = if (state.messages.isEmpty() && state.session.title.startsWith("Nouvelle")) {
-                prompt.lineSequence().firstOrNull()?.take(42)?.trim().orEmpty()
+                prompt.lineSequence().firstOrNull()?.take(48)?.trim().orEmpty()
                     .ifBlank { state.session.title }
             } else {
                 state.session.title
@@ -128,24 +206,28 @@ class ConcurrentSessionCoordinator @Inject constructor(
             val userMsg = ChatMessage.User(
                 content = prompt,
                 timestampEpochMs = now,
+                mode = mode,
                 modelOverride = modelOverride
             )
             val streamingPlaceholder = ChatMessage.Assistant(
                 id = "stream_${UUID.randomUUID()}",
                 timestampEpochMs = now + 1,
                 content = "",
-                isStreaming = true
+                isStreaming = true,
+                modelName = modelOverride ?: state.session.activeModel
             )
             state.copy(
                 session = state.session.copy(
                     title = updatedTitle,
                     status = SessionStatus.WAITING,
+                    mode = mode,
                     updatedAtEpochMs = now,
                     activeModel = modelOverride ?: state.session.activeModel
                 ),
                 messages = state.messages + userMsg + streamingPlaceholder,
-                liveStatusBanner = "Connexion au flux agy…",
-                lastError = null
+                liveStatusBanner = "Envoi vers agy…",
+                lastError = null,
+                isHydrated = true
             )
         }
     }
@@ -154,7 +236,11 @@ class ConcurrentSessionCoordinator @Inject constructor(
      * Lance (ou garantit) une écoute SSE dédiée à [sessionId] en tâche de fond.
      * Attend brièvement l'ouverture du flux (`onOpen`) pour éviter la perte des premiers tokens.
      */
-    suspend fun ensureStreamStarted(sessionId: String, waitForOpenMs: Long = 1_500L) {
+    suspend fun ensureStreamStarted(
+        sessionId: String,
+        waitForOpenMs: Long = 1_500L,
+        onReconnected: (suspend () -> Unit)? = null
+    ) {
         val existingJob = activeStreamJobs[sessionId]
         if (existingJob != null && existingJob.isActive) return
 
@@ -167,13 +253,16 @@ class ConcurrentSessionCoordinator @Inject constructor(
             )
         }
 
+        val initialLastId = lastKnownEventIds[sessionId]
+
         val job = appScope.launch {
             try {
                 sseClient.streamSession(
                     sessionId = sessionId,
+                    initialLastEventId = initialLastId,
                     onStreamOpened = { openedSignal.complete(Unit) }
                 ).collect { signal ->
-                    handleSseSignal(sessionId, signal)
+                    handleSseSignal(sessionId, signal, onReconnected)
                 }
             } finally {
                 if (!openedSignal.isCompleted) {
@@ -190,10 +279,30 @@ class ConcurrentSessionCoordinator @Inject constructor(
         }
     }
 
-    fun attachStreamIfNotRunning(sessionId: String) {
+    fun attachStreamIfNotRunning(
+        sessionId: String,
+        onReconnected: (suspend () -> Unit)? = null
+    ) {
         if (activeStreamJobs[sessionId]?.isActive == true) return
         appScope.launch {
-            ensureStreamStarted(sessionId, waitForOpenMs = 0L)
+            ensureStreamStarted(
+                sessionId = sessionId,
+                waitForOpenMs = 0L,
+                onReconnected = onReconnected
+            )
+        }
+    }
+
+    fun reconnectActiveStreams(onReconnected: (suspend (String) -> Unit)? = null) {
+        val runningIds = _sessionsRuntime.value.values
+            .filter { it.isRunning || it.connectionState == ConnectionState.RECONNECTING }
+            .map { it.session.sessionId }
+        for (id in runningIds) {
+            if (activeStreamJobs[id]?.isActive != true) {
+                attachStreamIfNotRunning(id) {
+                    onReconnected?.invoke(id)
+                }
+            }
         }
     }
 
@@ -244,16 +353,34 @@ class ConcurrentSessionCoordinator @Inject constructor(
         }
     }
 
-    private fun handleSseSignal(sessionId: String, signal: AgySseClient.SseSignal) {
+    private fun handleSseSignal(
+        sessionId: String,
+        signal: AgySseClient.SseSignal,
+        onReconnected: (suspend () -> Unit)?
+    ) {
         val isBackground = currentlyViewedSessionId != sessionId
         when (signal) {
             is AgySseClient.SseSignal.Connected -> {
                 updateSession(sessionId) { state ->
+                    val nextConn = if (state.isRunning) {
+                        ConnectionState.STREAMING
+                    } else {
+                        ConnectionState.CONNECTED_IDLE
+                    }
                     state.copy(
-                        connectionState = ConnectionState.STREAMING,
+                        connectionState = nextConn,
                         reconnectAttempt = 0,
-                        liveStatusBanner = state.liveStatusBanner ?: "Connecté à agy…"
+                        liveStatusBanner = if (state.isRunning) {
+                            state.liveStatusBanner ?: "Connecté à agy…"
+                        } else {
+                            null
+                        }
                     )
+                }
+                if (signal.isReconnect && onReconnected != null) {
+                    appScope.launch {
+                        runCatching { onReconnected.invoke() }
+                    }
                 }
             }
 
@@ -269,10 +396,10 @@ class ConcurrentSessionCoordinator @Inject constructor(
 
             is AgySseClient.SseSignal.Terminated -> {
                 updateSession(sessionId) { state ->
-                    val finishedStatus = if (state.session.status == SessionStatus.ERROR) {
-                        SessionStatus.ERROR
-                    } else {
-                        SessionStatus.COMPLETED
+                    val finishedStatus = when (state.session.status) {
+                        SessionStatus.ERROR -> SessionStatus.ERROR
+                        SessionStatus.RUNNING, SessionStatus.WAITING -> SessionStatus.COMPLETED
+                        else -> state.session.status
                     }
                     state.copy(
                         session = state.session.copy(
@@ -292,6 +419,9 @@ class ConcurrentSessionCoordinator @Inject constructor(
             }
 
             is AgySseClient.SseSignal.Event -> {
+                signal.event.eventId?.takeIf { it.isNotBlank() }?.let {
+                    lastKnownEventIds[sessionId] = it
+                }
                 applyStreamEvent(sessionId, signal.event, isBackground)
             }
         }
@@ -305,11 +435,29 @@ class ConcurrentSessionCoordinator @Inject constructor(
         val now = System.currentTimeMillis()
         updateSession(sessionId) { state ->
             when (event) {
+                is StreamEvent.Init -> {
+                    val resolvedModel = event.model?.takeIf { it.isNotBlank() } ?: state.session.activeModel
+                    val updatedMessages = updateStreamingAssistantModel(state.messages, resolvedModel)
+                    state.copy(
+                        session = state.session.copy(
+                            status = SessionStatus.RUNNING,
+                            activeModel = resolvedModel,
+                            cwd = event.cwd ?: state.session.cwd,
+                            agyConversationId = event.conversationId ?: state.session.agyConversationId,
+                            updatedAtEpochMs = now
+                        ),
+                        messages = updatedMessages,
+                        connectionState = ConnectionState.STREAMING,
+                        liveStatusBanner = resolvedModel?.let { "Agent prêt · $it" } ?: "Agent initialisé"
+                    )
+                }
+
                 is StreamEvent.Token -> {
                     val updatedMessages = appendTokenToAssistant(
                         messages = state.messages,
                         token = event.text,
                         messageId = event.messageId,
+                        modelName = state.session.activeModel,
                         timestamp = now
                     )
                     state.copy(
@@ -319,6 +467,7 @@ class ConcurrentSessionCoordinator @Inject constructor(
                         ),
                         messages = updatedMessages,
                         connectionState = ConnectionState.STREAMING,
+                        activeToolName = null,
                         liveStatusBanner = null,
                         hasUnreadUpdates = state.hasUnreadUpdates || isBackground
                     )
@@ -330,6 +479,11 @@ class ConcurrentSessionCoordinator @Inject constructor(
                             status = event.status,
                             updatedAtEpochMs = now
                         ),
+                        connectionState = if (event.status == SessionStatus.RUNNING) {
+                            ConnectionState.STREAMING
+                        } else {
+                            state.connectionState
+                        },
                         liveStatusBanner = event.detail.ifBlank { null },
                         hasUnreadUpdates = state.hasUnreadUpdates || isBackground
                     )
@@ -341,47 +495,119 @@ class ConcurrentSessionCoordinator @Inject constructor(
                         event = event,
                         timestamp = now
                     )
+                    val banner = if (event.toolStatus == com.agyaccess.app.domain.model.ToolCallStatus.RUNNING) {
+                        "${event.toolName} · ${event.summary}"
+                    } else {
+                        null
+                    }
                     state.copy(
                         session = state.session.copy(
                             status = SessionStatus.RUNNING,
                             updatedAtEpochMs = now
                         ),
                         messages = updatedMessages,
-                        activeToolName = event.toolName,
-                        liveStatusBanner = "Outil : ${event.toolName} — ${event.summary}",
+                        connectionState = ConnectionState.STREAMING,
+                        activeToolName = if (banner != null) event.toolName else null,
+                        liveStatusBanner = banner,
                         hasUnreadUpdates = state.hasUnreadUpdates || isBackground
                     )
                 }
 
+                is StreamEvent.TurnResult -> {
+                    val isErr = event.status.equals("ERROR", ignoreCase = true) || !event.error.isNullOrBlank()
+                    if (isErr) {
+                        val errMsg = event.error ?: "Erreur retournée par l'agent agy."
+                        val updatedMessages = finalizeActiveAssistantMessage(
+                            messages = state.messages,
+                            cancelled = false,
+                            dropIfEmpty = true
+                        ) + ChatMessage.SystemError(
+                            code = "AGY_RESULT_ERROR",
+                            message = errMsg,
+                            recoverable = true,
+                            timestampEpochMs = now
+                        )
+                        state.copy(
+                            session = state.session.copy(
+                                status = SessionStatus.ERROR,
+                                updatedAtEpochMs = now
+                            ),
+                            messages = updatedMessages,
+                            lastError = errMsg,
+                            liveStatusBanner = null,
+                            activeToolName = null,
+                            hasUnreadUpdates = state.hasUnreadUpdates || isBackground
+                        )
+                    } else {
+                        val updatedMessages = applyTurnResultToAssistant(
+                            messages = state.messages,
+                            responseText = event.responseText,
+                            modelName = state.session.activeModel,
+                            durationSeconds = event.durationSeconds,
+                            usage = event.usage,
+                            numTurns = event.numTurns,
+                            timestamp = now
+                        )
+                        val mergedTotalUsage = mergeUsage(state.session.totalUsage, event.usage)
+                        state.copy(
+                            session = state.session.copy(
+                                updatedAtEpochMs = now,
+                                totalUsage = mergedTotalUsage
+                            ),
+                            messages = updatedMessages,
+                            hasUnreadUpdates = state.hasUnreadUpdates || isBackground
+                        )
+                    }
+                }
+
                 is StreamEvent.Done -> {
+                    val finalStatus = when (event.status?.lowercase()) {
+                        "error", "failed" -> SessionStatus.ERROR
+                        "cancelled" -> SessionStatus.IDLE
+                        else -> if (state.session.status == SessionStatus.ERROR) {
+                            SessionStatus.ERROR
+                        } else {
+                            SessionStatus.COMPLETED
+                        }
+                    }
                     state.copy(
                         session = state.session.copy(
-                            status = SessionStatus.COMPLETED,
+                            status = finalStatus,
+                            activeModel = event.activeModel ?: state.session.activeModel,
                             updatedAtEpochMs = now
                         ),
                         messages = finalizeActiveAssistantMessage(
                             messages = state.messages,
-                            cancelled = false,
+                            cancelled = event.status.equals("cancelled", ignoreCase = true),
                             dropIfEmpty = true
                         ),
-                        connectionState = ConnectionState.DISCONNECTED,
+                        // Le flux SSE reste ouvert en veille pour le multi-turn !
+                        connectionState = ConnectionState.CONNECTED_IDLE,
                         liveStatusBanner = null,
                         activeToolName = null,
+                        lastError = event.error ?: state.lastError,
                         hasUnreadUpdates = state.hasUnreadUpdates || isBackground
                     )
                 }
 
                 is StreamEvent.Error -> {
-                    val updatedMessages = finalizeActiveAssistantMessage(
+                    val alreadyHasSameError = (state.messages.lastOrNull() as? ChatMessage.SystemError)
+                        ?.message == event.message
+                    val baseMessages = finalizeActiveAssistantMessage(
                         messages = state.messages,
                         cancelled = false,
                         dropIfEmpty = true
-                    ) + ChatMessage.SystemError(
-                        code = event.code,
-                        message = event.message,
-                        recoverable = event.recoverable,
-                        timestampEpochMs = now
                     )
+                    val updatedMessages = if (alreadyHasSameError) {
+                        baseMessages
+                    } else {
+                        baseMessages + ChatMessage.SystemError(
+                            code = event.code,
+                            message = event.message,
+                            recoverable = event.recoverable,
+                            timestampEpochMs = now
+                        )
+                    }
                     state.copy(
                         session = state.session.copy(
                             status = SessionStatus.ERROR,
@@ -403,23 +629,30 @@ class ConcurrentSessionCoordinator @Inject constructor(
         }
     }
 
+    private fun updateStreamingAssistantModel(
+        messages: List<ChatMessage>,
+        modelName: String?
+    ): List<ChatMessage> {
+        if (modelName.isNullOrBlank()) return messages
+        val last = messages.lastOrNull() as? ChatMessage.Assistant ?: return messages
+        if (!last.isStreaming) return messages
+        return messages.dropLast(1) + last.copy(modelName = modelName)
+    }
+
     private fun appendTokenToAssistant(
         messages: List<ChatMessage>,
         token: String,
         messageId: String?,
+        modelName: String?,
         timestamp: Long
     ): List<ChatMessage> {
+        if (token.isEmpty()) return messages
         val last = messages.lastOrNull()
         return if (last is ChatMessage.Assistant && last.isStreaming) {
-            val newContent = when {
-                last.content.isEmpty() -> token
-                token == last.content -> last.content
-                token.startsWith(last.content) -> token
-                else -> last.content + token
-            }
             messages.dropLast(1) + last.copy(
                 id = messageId ?: last.id,
-                content = newContent,
+                content = last.content + token,
+                modelName = modelName ?: last.modelName,
                 timestampEpochMs = timestamp
             )
         } else {
@@ -427,9 +660,54 @@ class ConcurrentSessionCoordinator @Inject constructor(
                 id = messageId ?: "stream_${UUID.randomUUID()}",
                 content = token,
                 isStreaming = true,
+                modelName = modelName,
                 timestampEpochMs = timestamp
             )
         }
+    }
+
+    private fun applyTurnResultToAssistant(
+        messages: List<ChatMessage>,
+        responseText: String?,
+        modelName: String?,
+        durationSeconds: Double?,
+        usage: TokenUsage?,
+        numTurns: Int?,
+        timestamp: Long
+    ): List<ChatMessage> {
+        val last = messages.lastOrNull()
+        if (last is ChatMessage.Assistant) {
+            val resolvedText = if (last.content.isBlank() && !responseText.isNullOrBlank()) {
+                responseText
+            } else {
+                last.content
+            }
+            if (resolvedText.isBlank()) {
+                return messages.dropLast(1)
+            }
+            return messages.dropLast(1) + last.copy(
+                content = resolvedText,
+                isStreaming = false,
+                modelName = modelName ?: last.modelName,
+                durationSeconds = durationSeconds ?: last.durationSeconds,
+                usage = usage ?: last.usage,
+                numTurns = numTurns ?: last.numTurns,
+                timestampEpochMs = timestamp
+            )
+        }
+        if (!responseText.isNullOrBlank()) {
+            return messages + ChatMessage.Assistant(
+                id = "result_${UUID.randomUUID()}",
+                content = responseText,
+                isStreaming = false,
+                modelName = modelName,
+                durationSeconds = durationSeconds,
+                usage = usage,
+                numTurns = numTurns,
+                timestampEpochMs = timestamp
+            )
+        }
+        return messages
     }
 
     private fun upsertToolCallMessage(
@@ -440,19 +718,20 @@ class ConcurrentSessionCoordinator @Inject constructor(
         val existingIndex = messages.indexOfLast {
             it is ChatMessage.ToolCall && it.id == event.callId
         }
+        val existingTool = if (existingIndex >= 0) messages[existingIndex] as? ChatMessage.ToolCall else null
         val toolMessage = ChatMessage.ToolCall(
             id = event.callId,
             timestampEpochMs = timestamp,
             toolName = event.toolName,
             summary = event.summary,
-            argumentsPreview = event.argumentsPreview,
-            outputPreview = event.outputPreview,
+            argumentsPreview = event.argumentsPreview ?: existingTool?.argumentsPreview,
+            outputPreview = event.outputPreview ?: existingTool?.outputPreview,
+            durationSeconds = event.durationSeconds ?: existingTool?.durationSeconds,
             status = event.toolStatus
         )
         return if (existingIndex >= 0) {
             messages.toMutableList().apply { set(existingIndex, toolMessage) }
         } else {
-            // Si une bulle assistant vide était en attente à la fin, on la conserve après l'outil
             val last = messages.lastOrNull()
             if (last is ChatMessage.Assistant && last.isStreaming && last.content.isEmpty()) {
                 messages.dropLast(1) + toolMessage + last
@@ -493,6 +772,18 @@ class ConcurrentSessionCoordinator @Inject constructor(
                 state
             }
         }
+    }
+
+    private fun mergeUsage(base: TokenUsage?, delta: TokenUsage?): TokenUsage? {
+        if (delta == null) return base
+        if (base == null) return delta
+        return TokenUsage(
+            inputTokens = base.inputTokens + delta.inputTokens,
+            outputTokens = base.outputTokens + delta.outputTokens,
+            thinkingTokens = base.thinkingTokens + delta.thinkingTokens,
+            cacheReadTokens = base.cacheReadTokens + delta.cacheReadTokens,
+            totalTokens = base.totalTokens + delta.totalTokens
+        )
     }
 
     private fun updateSession(

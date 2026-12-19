@@ -25,8 +25,10 @@ import kotlin.math.min
  * `GET /api/v1/sessions/{session_id}/stream`.
  *
  * - S'appuie sur `okhttp-sse` avec le client TLS/Pinning fourni par [SecureOkHttpProvider].
- * - Supporte la reconnexion automatique avec backoff exponentiel et reprise par `Last-Event-ID`.
- * - Ferme immédiatement la connexion réseau dès annulation de la coroutine ou réception de `done`.
+ * - Supporte la reconnexion automatique avec backoff exponentiel plafonné et reprise fiable
+ *   par `Last-Event-ID` (séquence monotone côté agy-bridge v2).
+ * - Distingue une première connexion d'une reconnexion afin de permettre la réconciliation
+ *   d'état si le mobile a dormi longtemps.
  */
 @Singleton
 class AgySseClient @Inject constructor(
@@ -34,28 +36,29 @@ class AgySseClient @Inject constructor(
     private val parser: AgySseEventParser
 ) {
     sealed interface SseSignal {
-        data object Connected : SseSignal
+        data class Connected(val isReconnect: Boolean = false) : SseSignal
         data class Event(val event: StreamEvent) : SseSignal
         data class Reconnecting(val attempt: Int, val reason: String) : SseSignal
         data object Terminated : SseSignal
     }
 
     /**
-     * Ouvre un flux SSE persistant avec reconnexion gracieuse jusqu'à réception
-     * d'un événement [StreamEvent.Done], d'une erreur fatale, ou d'une annulation.
+     * Ouvre un flux SSE persistant avec reconnexion gracieuse jusqu'à erreur fatale
+     * (401/403/404), fermeture volontaire du serveur ou annulation de la coroutine.
      */
     fun streamSession(
         sessionId: String,
+        initialLastEventId: String? = null,
         onStreamOpened: (() -> Unit)? = null
     ): Flow<SseSignal> = flow {
         require(Session.isValidSessionId(sessionId)) {
             "Identifiant UUID de session invalide."
         }
 
-        var lastEventId: String? = null
+        var lastEventId: String? = initialLastEventId
         var attempt = 0
         var shouldContinue = true
-        var notifiedOpen = false
+        var hasEverConnected = false
 
         while (shouldContinue) {
             var completedNormally = false
@@ -65,19 +68,19 @@ class AgySseClient @Inject constructor(
             openSingleConnection(sessionId, lastEventId).collect { signal ->
                 when (signal) {
                     is SseSignal.Connected -> {
+                        val isReconnect = hasEverConnected
+                        hasEverConnected = true
                         attempt = 0
-                        if (!notifiedOpen) {
-                            notifiedOpen = true
+                        if (!isReconnect) {
                             onStreamOpened?.invoke()
                         }
-                        emit(signal)
+                        emit(SseSignal.Connected(isReconnect = isReconnect))
                     }
 
                     is SseSignal.Event -> {
-                        signal.event.eventId?.let { lastEventId = it }
+                        signal.event.eventId?.takeIf { it.isNotBlank() }?.let { lastEventId = it }
                         emit(signal)
                         when (signal.event) {
-                            is StreamEvent.Done -> Unit
                             is StreamEvent.Error -> {
                                 if (!signal.event.recoverable) fatalError = true
                             }
@@ -107,18 +110,18 @@ class AgySseClient @Inject constructor(
                                 eventId = lastEventId,
                                 code = "SSE_RECONNECT_EXHAUSTED",
                                 message = failureReason
-                                    ?: "Connexion interrompue après $MAX_RECONNECT_ATTEMPTS tentatives.",
+                                    ?: "Connexion interrompue après $MAX_RECONNECT_ATTEMPTS tentatives. Appuyez sur Reconnecter.",
                                 recoverable = false
                             )
                         )
                     )
                     shouldContinue = false
                 } else {
-                    val backoffMs = min(1000L * (1L shl (attempt - 1)), MAX_BACKOFF_MS)
+                    val backoffMs = min(1_000L * (1L shl min(attempt - 1, 4)), MAX_BACKOFF_MS)
                     emit(
                         SseSignal.Reconnecting(
                             attempt = attempt,
-                            reason = failureReason ?: "Perte de connexion au NAS"
+                            reason = failureReason ?: "Perte de connexion au serveur"
                         )
                     )
                     delay(backoffMs)
@@ -146,7 +149,7 @@ class AgySseClient @Inject constructor(
         val factory = EventSources.createFactory(client)
         val listener = object : EventSourceListener() {
             override fun onOpen(eventSource: EventSource, response: Response) {
-                trySend(SseSignal.Connected)
+                trySend(SseSignal.Connected(isReconnect = false))
             }
 
             override fun onEvent(
@@ -178,14 +181,20 @@ class AgySseClient @Inject constructor(
                     return
                 }
                 val httpCode = response?.code
-                val isAuthOrClientError = httpCode != null && httpCode in 400..499 && httpCode != 408 && httpCode != 429
+                val isAuthOrClientError =
+                    httpCode != null && httpCode in 400..499 && httpCode != 408 && httpCode != 429
                 if (isAuthOrClientError) {
+                    val hint = when (httpCode) {
+                        401, 403 -> "Authentification refusée (HTTP $httpCode). Vérifiez Tailscale ou votre token."
+                        404 -> "Session introuvable sur le serveur (HTTP 404)."
+                        else -> "Rejet du serveur (HTTP $httpCode)."
+                    }
                     trySend(
                         SseSignal.Event(
                             StreamEvent.Error(
                                 eventId = lastEventId,
                                 code = "HTTP_$httpCode",
-                                message = "Rejet du serveur NAS (HTTP $httpCode). Vérifiez votre clé API ou session.",
+                                message = hint,
                                 recoverable = false
                             )
                         )
@@ -210,14 +219,10 @@ class AgySseClient @Inject constructor(
         }
     }
 
-    /**
-     * Helper utile pour attendre que la connexion SSE soit établie (avec timeout externe)
-     * avant de déclencher l'envoi du prompt.
-     */
     fun createReadinessSignal(): CompletableDeferred<Unit> = CompletableDeferred()
 
     companion object {
-        private const val MAX_RECONNECT_ATTEMPTS = 5
-        private const val MAX_BACKOFF_MS = 16_000L
+        private const val MAX_RECONNECT_ATTEMPTS = 20
+        private const val MAX_BACKOFF_MS = 15_000L
     }
 }

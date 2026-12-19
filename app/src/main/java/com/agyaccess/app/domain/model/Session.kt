@@ -19,6 +19,7 @@ enum class SessionStatus {
 enum class ConnectionState {
     DISCONNECTED,
     CONNECTING,
+    CONNECTED_IDLE,
     STREAMING,
     RECONNECTING
 }
@@ -34,7 +35,14 @@ data class Session(
     val isArchived: Boolean = false,
     val createdAtEpochMs: Long,
     val updatedAtEpochMs: Long,
-    val activeModel: String? = null
+    val mode: String = "auto",
+    val activeModel: String? = null,
+    val cwd: String? = null,
+    val agyConversationId: String? = null,
+    val lastMessagePreview: String? = null,
+    val messagesCount: Int = 0,
+    val lastEventId: Int = -1,
+    val totalUsage: TokenUsage? = null
 ) {
     companion object {
         private val UUID_REGEX = Regex(
@@ -59,11 +67,11 @@ data class SessionRuntimeState(
     val activeToolName: String? = null,
     val hasUnreadUpdates: Boolean = false,
     val lastError: String? = null,
-    val reconnectAttempt: Int = 0
+    val reconnectAttempt: Int = 0,
+    val isHydrated: Boolean = false,
+    val isLoadingHistory: Boolean = false
 ) {
     val isRunning: Boolean
         get() = session.status == SessionStatus.RUNNING ||
-            session.status == SessionStatus.WAITING ||
-            connectionState == ConnectionState.STREAMING ||
-            connectionState == ConnectionState.RECONNECTING
+            session.status == SessionStatus.WAITING
 }
